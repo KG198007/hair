@@ -1,0 +1,127 @@
+from flask import Flask, render_template, request, jsonify, send_from_directory
+import requests, json, os
+
+# --- (Προαιρετικά) OpenAI ---
+# import openai
+# openai.api_key = "TO_OPENAI_API_KEY"
+
+app = Flask(__name__)
+
+# --- Demo dataset: ιστορικές πόλεις ---
+CITIES = [
+    {"id":"aigialeia", "name":"Aigialeia", "lat":38.2469, "lng":22.0521,
+     "short":"Δήμος Αιγιαλείας, Αχαΐα — παραθαλάσσια περιοχή με ιστορία από αρχαία χρόνια."},
+    {"id":"nafplio", "name":"Nafplio", "lat":37.5670, "lng":22.8070,
+     "short":"Ναύπλιο — ιστορική πόλη, πρώτη πρωτεύουσα του σύγχρονου Ελληνικού κράτους."},
+    {"id":"corinth", "name":"Ancient Corinth", "lat":37.9393, "lng":22.9317,
+     "short":"Αρχαία Κόρινθος — σημαντικός αρχαίος σταθμός στις εμπορικές οδούς."},
+    {"id":"thessaloniki", "name":"Thessaloniki", "lat":40.6401, "lng":22.9444,
+     "short":"Θεσσαλονίκη — μεγάλη ιστορία, βυζαντινά μνημεία."},
+    {"id":"heraklion", "name":"Heraklion", "lat":35.3387, "lng":25.1442,
+     "short":"Ηράκλειο — Κρήτη, κοντά στο Ανάκτορο της Κνωσού."},
+    {"id":"rhodes", "name":"Rhodes", "lat":36.4349, "lng":28.2176,
+     "short":"Ρόδος — μεσαιωνική παλιά πόλη, σημαντική ιστορική παρουσία."}
+]
+
+# --- Demo seas (centers) ---
+SEAS = [
+    {"id":"aegean","name":"Aegean Sea","center":[38.5,24.0]},
+    {"id":"ionian","name":"Ionian Sea","center":[38.0,20.5]},
+    {"id":"cretan","name":"Cretan Sea","center":[35.1,24.7]}
+]
+
+WIKIDATA_SPARQL_URL = "https://query.wikidata.org/sparql"
+
+@app.route("/")
+def index():
+    return render_template("map.html")
+
+@app.route("/api/cities")
+def api_cities():
+    return jsonify(CITIES)
+
+@app.route("/api/seas")
+def api_seas():
+    return jsonify(SEAS)
+
+@app.route("/api/locate", methods=["POST"])
+def api_locate():
+    data = request.json or {}
+    target = (data.get("target") or "").strip().lower()
+    # search cities
+    for c in CITIES:
+        if c["id"] == target or c["name"].lower() == target:
+            return jsonify({"type":"city","id":c["id"],"name":c["name"],"lat":c["lat"],"lng":c["lng"],"short":c["short"]})
+    # search seas
+    for s in SEAS:
+        if s["id"] == target or s["name"].lower() == target:
+            return jsonify({"type":"sea","id":s["id"],"name":s["name"],"center":s["center"]})
+    return jsonify({"error":"not found"}), 404
+
+@app.route("/api/describe", methods=["POST"])
+def api_describe():
+    q = (request.json or {}).get("q","")
+    if not q:
+        return jsonify({"text":"Δώσε όνομα τοποθεσίας για περιγραφή."})
+    # ---- Optional: call OpenAI here to generate rich Greek description ----
+    # Example fallback demo text:
+    response_text = f"(Demo) Σύντομη περιγραφή για: {q}"
+    # If you have OpenAI uncomment and use:
+    # completion = openai.ChatCompletion.create(model="gpt-4", messages=[{"role":"user","content":f"Give a short description about {q} in Greek."}])
+    # response_text = completion.choices[0].message.content
+    return jsonify({"text": response_text})
+
+@app.route("/api/wikidata_places", methods=["GET"])
+def api_wikidata_places():
+    q = (request.args.get("q") or "").strip()
+    if not q:
+        return jsonify({"error":"missing q param"}), 400
+
+    # Basic SPARQL to fetch museums / archaeological sites / settlements with coordinates or labels matching q
+    sparql = f"""
+    SELECT DISTINCT ?place ?placeLabel ?coord ?desc WHERE {{
+      ?place (wdt:P31/wdt:P279*) ?type .
+      VALUES ?type {{ wd:Q33506 wd:Q839954 wd:Q12280 wd:Q41176 }} 
+      OPTIONAL {{ ?place wdt:P625 ?coord. }}
+      OPTIONAL {{ ?place schema:description ?desc FILTER(LANG(?desc)='el') }}
+      SERVICE wikibase:label {{ bd:serviceParam wikibase:language "el,en". }}
+      ?place rdfs:label ?plabel .
+      FILTER(CONTAINS(LCASE(STR(?plabel)), "{q.lower()}") || CONTAINS(LCASE(STR(?placeLabel)), "{q.lower()}"))
+    }}
+    LIMIT 200
+    """
+    headers = {"Accept":"application/sparql-results+json","User-Agent":"GreeceTourDemo/1.0 (example@example.com)"}
+    try:
+        r = requests.get(WIKIDATA_SPARQL_URL, params={"query": sparql}, headers=headers, timeout=30)
+        r.raise_for_status()
+    except Exception as e:
+        return jsonify({"error":"wikidata error", "detail": str(e)}), 500
+
+    data = r.json()
+    out = []
+    for b in data.get("results", {}).get("bindings", []):
+        label = b.get("placeLabel", {}).get("value") or b.get("plabel", {}).get("value")
+        desc = b.get("desc", {}).get("value") if b.get("desc") else ""
+        coord = b.get("coord", {}).get("value")  # "Point(long lat)"
+        lat = lng = None
+        if coord:
+            try:
+                inside = coord.replace("Point(", "").replace(")", "").split()
+                lng = float(inside[0]); lat = float(inside[1])
+            except:
+                lat = lng = None
+        out.append({"label": label, "desc": desc, "lat": lat, "lng": lng})
+    return jsonify(out)
+
+# Serve geojson from static/geo
+@app.route("/static/geo/<path:filename>")
+def static_geo(filename):
+    return send_from_directory(os.path.join(app.root_path, "static/geo"), filename)
+
+# Serve models from static/models
+@app.route("/models/<path:filename>")
+def serve_models(filename):
+    return send_from_directory(os.path.join(app.root_path, "static/models"), filename)
+
+if __name__ == "__main__":
+    app.run(debug=True)
